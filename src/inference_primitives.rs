@@ -4,13 +4,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde::ser::SerializeStruct;
 use tch;
 use tch::IndexOp;
-use chess_utils::utils::get_direction_to_target;
+use chess_utils::consts::{RANK_1, RANK_8};
+use chess_utils::utils::{get_direction_to_target};
 use chess_utils::utils::get_distance_in_direction_not_zero;
 use chess_utils::utils::map_rank_and_file_to_sq;
 use chess_utils::utils::get_file_index;
 use chess_utils::utils::get_rank_index;
 
-use crate::chessboard::Chessboard;
+use crate::chessboard::{Chessboard, PieceType};
 use crate::chessboard::Colors;
 use crate::chessboard::Move;
 use crate::datastructures::Array;
@@ -49,8 +50,17 @@ impl PositionPrior {
         Self(tens)
     }
 
+    /// Gets the tensor index corresponding to the move
     fn tens_idx_from_mv(mv: &Move) -> (i32, i32, i32) {
         let (i, j) = map_sq_to_8x8_plane_idx(mv.get_src());
+        // knight, promotions require special handling
+        if mv.get_piece_type() == PieceType::KNIGHT {
+            return (i, j, get_knightmove_index(mv.get_src(), mv.get_dest()));
+        }
+        else if mv.get_piece_type() == PieceType::PAWN && (mv.get_dest() & (RANK_1 | RANK_8) > 0) && (mv.get_promotion().is_underpromotion()) {
+            return (i, j, get_underpromotion_index(mv.get_src(), mv.get_dest(), mv.get_promotion()));
+        }
+        // any 'queen move'
         let dir = get_direction_to_target(mv.get_src(), mv.get_dest()).unwrap();
         let distance = get_distance_in_direction_not_zero(mv.get_src(), mv.get_dest(), dir.clone());
         (i, j, 8 * (dir as i32) + distance)
@@ -97,7 +107,7 @@ impl Clone for PositionTensor {
 pub struct PositionInferenceResult {
     priors: PositionPrior,
     value: f64,
-    request_id: usize
+    request_id: u64 
 }
 
 impl PositionInferenceResult {
@@ -105,11 +115,11 @@ impl PositionInferenceResult {
         (self.priors, self.value)
     }
     
-    pub fn new(priors: PositionPrior, value: f64, request_id: usize) -> Self {
+    pub fn new(priors: PositionPrior, value: f64, request_id: u64) -> Self {
         Self { priors, value, request_id }
     }
     
-    pub fn get_request_id(&self) -> usize {
+    pub fn get_request_id(&self) -> u64 {
         self.request_id
     }
 }
@@ -262,11 +272,14 @@ macro_rules! impl_serializable_tensor {
                             return Err(E::custom("invalid tensor byte length"));
                         }
 
-                        let data: Vec<$rust_ty> =
-                            bytemuck::cast_slice(v).to_vec();
+                        let data: Vec<$rust_ty> = v
+                            .chunks_exact(std::mem::size_of::<$rust_ty>())
+                            .map(bytemuck::pod_read_unaligned::<$rust_ty>)
+                            .collect();
 
                         let tensor = tch::Tensor::f_from_slice(&data)
-                            .map_err(|e| E::custom(e.to_string()))?;
+                            .map_err(|e| E::custom(e.to_string()))?
+                            .view($name::EXPECTED_SHAPE);
 
                         Ok($name(tensor))
                     }
@@ -284,13 +297,58 @@ impl_serializable_tensor!(PositionWithContextTensor, dtype = tch::Kind::Float, r
 #[derive(Serialize, Deserialize)]
 pub struct PositionInferenceRequest {
     tensor: PositionWithContextTensor,
-    move_id: usize,
+    move_id: u64,
     requester_id: uuid::Uuid,
 }
 
 impl PositionInferenceRequest {
-    pub fn into_tuple(self) -> (PositionWithContextTensor, usize, uuid::Uuid) {
+    pub fn into_tuple(self) -> (PositionWithContextTensor, u64, uuid::Uuid) {
         (self.tensor, self.move_id, self.requester_id)
+    }
+
+    pub fn new(tensor: PositionWithContextTensor, move_id: u64, requester_id: uuid::Uuid) -> Self {
+        Self {tensor, move_id, requester_id}
+    }
+
+    pub fn get_id(&self) -> u64 {
+        self.move_id
     }
 }
 
+// inference specific utils
+
+pub fn get_knightmove_index(src: u64, dest: u64) -> i32 {
+    let src_rank = get_rank_index(src).unwrap() as i32;
+    let src_file = get_file_index(src).unwrap() as i32;
+    let dest_rank = get_rank_index(dest).unwrap() as i32;
+    let dest_file = get_file_index(dest).unwrap() as i32;
+
+    let rank_diff = dest_rank - src_rank;
+    let file_diff = dest_file - src_file;
+
+    if !((rank_diff.abs() == 2 && file_diff.abs() == 1) || (rank_diff.abs() == 1 && file_diff.abs() == 2)) {
+        panic!("Not a knight move!");
+    }
+
+    let quadrant = (((rank_diff > 0) as i32) << 1) | ((file_diff > 0) as i32);
+    let which = (rank_diff.abs() > file_diff.abs()) as i32;
+
+    56 + (2 * quadrant + which)
+}
+
+pub fn get_underpromotion_index(src: u64, dest: u64, piece_type: PieceType) -> i32 {
+    if ((piece_type.to_u64()) < 1) || ((piece_type.to_u64()) > 3) {
+        panic!("Not an underpromotion!");
+    }
+
+    let src_rank = get_rank_index(src).unwrap() as i32;
+    let src_file = get_file_index(src).unwrap() as i32;
+    let dest_rank = get_rank_index(dest).unwrap() as i32;
+    let dest_file = get_file_index(dest).unwrap() as i32;
+
+    if !(((dest_rank - src_rank).abs() == 1) && ((dest_file - src_file).abs() <= 1)) {
+        panic!("Improper pawn move for underpromotion!");
+    }
+
+    64 + 3 * (piece_type.to_u64() as i32 - 1) + (dest_file - src_file + 1)
+}

@@ -1,4 +1,7 @@
 use core::arch::x86_64::_pext_u64;
+use std::hash::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
 
 use tch;
 use tokio;
@@ -76,6 +79,10 @@ impl PieceType {
     pub fn to_u64(&self) -> u64 {
         (*self as usize) as u64
     }
+
+    pub fn is_underpromotion(&self) -> bool {
+        self == &PieceType::ROOK || self == &PieceType::KNIGHT || self == &PieceType::BISHOP
+    }
 }
 
 
@@ -87,8 +94,8 @@ pub struct Move {
     color: Colors,
     enpassant_to: u64,
     rook_to_from: u64, // castling use only
-    king_to: u64, //castling use only
-    promotion: PieceType,
+    king_to: u64, // castling use only
+    promotion: PieceType, // TODO(cmccarson) need only represent underpromotions
 } // TODO compress into single u64
 
 
@@ -111,6 +118,16 @@ impl Move {
     #[inline]
     pub fn get_dest(&self) -> u64 {
         self.dest
+    }
+
+    #[inline]
+    pub fn get_piece_type(&self) -> PieceType {
+        self.piece_type
+    }
+
+    #[inline]
+    pub fn get_promotion(&self) -> PieceType {
+        self.promotion
     }
 
     #[inline]
@@ -252,7 +269,8 @@ fn get_next_piece_as_u64_and_rm_from_source(source: &mut u64) -> (usize, u64) {
     (piece_ind, piece_sq)
 }
 
-#[derive(Clone, Copy)]
+// TODO zobrist hashing
+#[derive(Clone, Copy, Hash)]
 pub struct Chessboard {
     pieces: [[u64; 6]; 2],
     enpassant_takes: u64, // bitboard square that gets set whe na pawn moves 2 squares forwards
@@ -316,6 +334,11 @@ impl Chessboard { // TODO zobrist hashing
             moves_since_takes: 0,
             enp_file: [true; 8],
         }
+    }
+
+    pub fn get_slow_hash(&self, hasher: &mut DefaultHasher) -> u64 {
+        self.hash(hasher);
+        hasher.finish()
     }
 
     pub fn new_blank() -> Chessboard {

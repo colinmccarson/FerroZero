@@ -34,5 +34,6 @@ COPY --from=builder /opt/libtorch /opt/libtorch
 COPY --from=builder /app/target/debug/worker /usr/local/bin/worker
 
 ENV LD_LIBRARY_PATH=/opt/libtorch/lib
+ENV RUST_BACKTRACE=1
 
 CMD ["worker"]

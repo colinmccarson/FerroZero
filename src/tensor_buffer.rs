@@ -1,16 +1,19 @@
+use std::ops::Deref;
 // redis in background
 // when queried for tensors, grabs a batch
 // runs inference on a deployed model
 // returns results to senders when inference completes
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dashmap;
 use flexbuffers;
 use flexbuffers::FlexbufferSerializer;
 use redis;
-use redis::{AsyncCommands};
+use redis::{aio, AsyncCommands, RedisError, RedisResult};
+use redis::aio::MultiplexedConnection;
 use serde::{Deserialize, Serialize};
 use tokio;
+use tokio::task::JoinHandle;
 use uuid;
 
 use crate::consts::*;
@@ -22,100 +25,134 @@ fn serialize<T>(value: T) -> FlexbufferSerializer where T: Serialize {
     s
 }
 
-pub struct InferenceClient {
-    connection: redis::aio::MultiplexedConnection,
-    pending: Arc<dashmap::DashMap<usize, tokio::sync::oneshot::Sender<PositionInferenceResult>>>,
-    counter: std::sync::atomic::AtomicUsize,
-    client_id: uuid::Uuid,
-    shutdown_tx: tokio::sync::watch::Sender<()>,
+fn get_multiplexed_connection(rt_handle: &tokio::runtime::Handle, uri: &str) -> Result<aio::MultiplexedConnection, RedisError> {
+    rt_handle.block_on(async {
+        let client = redis::Client::open(uri)?;
+        client.get_multiplexed_async_connection().await
+    })
 }
 
-impl InferenceClient {
-    pub fn new(uri: &str, rt_handle: tokio::runtime::Handle) -> Arc<Self> {
-        let connection = rt_handle.block_on(async {
-            let client = redis::Client::open(uri)?;
-            client.get_multiplexed_async_connection().await
-        }).unwrap();
-        let pending = Arc::new(dashmap::DashMap::new());
-        let counter = std::sync::atomic::AtomicUsize::new(0);
-        let client_id = uuid::Uuid::new_v4();
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
-        let me = Self { connection, pending, counter, client_id, shutdown_tx  };
-        let arc = Arc::new(me);
-        let arc_for_rt = arc.clone();
-        rt_handle.spawn(async move {
-            arc_for_rt.listen_for_inference_results(shutdown_rx).await
-        });
-        arc
-    }
+type PendingMap = Arc<dashmap::DashMap<u64, tokio::sync::oneshot::Sender<PositionInferenceResult>>>;
 
-    pub fn close(self) {
-        self.shutdown_tx.send(()).expect(
-            "Could not send shutdown signal to InferenceClient"
-        );
-    }
+pub struct InferenceClient {
+    pushing_connection: redis::aio::MultiplexedConnection,
+    pulling_connection: redis::aio::MultiplexedConnection,
+    pending: PendingMap,
+    counter: std::sync::atomic::AtomicU64, // TODO(cmccarson) decide if should use
+    client_id: uuid::Uuid,
+    shutdown_tx: tokio::sync::watch::Sender<()>,
+    inference_results_handle: Mutex<Option<JoinHandle<()>>>,
+}
 
-    async fn listen_for_inference_results(&self, mut shutdown: tokio::sync::watch::Receiver<()>) {
-        let mut connection = self.connection.clone();
-        loop {
-            tokio::select! {
+async fn listen_for_inference_results(mut pulling_connection: MultiplexedConnection, client_id: uuid::Uuid, pending: PendingMap, mut shutdown: tokio::sync::watch::Receiver<()>) {
+    loop {
+        tokio::select! {
                 _ = shutdown.changed() => break,
-                res = connection.brpop(self.client_id.to_string(), 0.0) => {
+                res = pulling_connection.brpop(client_id.to_string(), 0.0) => {
                     let (_key, payload): (String, Vec<u8>) = res.unwrap();
                     let r = flexbuffers::Reader::get_root(payload.as_slice()).unwrap();
                     let result = PositionInferenceResult::deserialize(r).unwrap();
 
-                    let rx = self.pending.remove(&result.get_request_id()).unwrap().1;
-                    rx.send(result).unwrap();
+                    let tx = pending.remove(&result.get_request_id()).unwrap().1;
+                    let _ = tx.send(result);
                 }
             }
-        }
+    }
+}
+
+impl InferenceClient {
+    pub fn new(uri: &str, rt_handle: tokio::runtime::Handle) -> Arc<Self> {
+        let pushing_connection = get_multiplexed_connection(&rt_handle, uri).unwrap();
+        let pulling_connection = get_multiplexed_connection(&rt_handle, uri).unwrap();
+        let pulling_connection_for_closure = pulling_connection.clone();
+        let pending = Arc::new(dashmap::DashMap::new());
+        let pending_for_closure = pending.clone();
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let client_id = uuid::Uuid::new_v4();
+        let client_id_for_closure = client_id.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
+        let inference_results_handle = Mutex::new(Some(rt_handle.spawn(async move {
+            listen_for_inference_results(pulling_connection_for_closure, client_id_for_closure, pending_for_closure, shutdown_rx).await
+        })));
+
+        let me = Self { pushing_connection, pulling_connection, pending, counter, client_id, shutdown_tx, inference_results_handle};
+        let arc = Arc::new(me);
+        arc
     }
 
-    pub async fn send_tensor(&self, tens: PositionWithContextTensor) -> (usize, tokio::sync::oneshot::Receiver<PositionInferenceResult>) {
-        let mut connection = self.connection.clone();
+    pub fn close(&self, rt: tokio::runtime::Handle) {
+        self.shutdown_tx.send(()).expect(
+            "Could not send shutdown signal to InferenceClient"
+        );
+        rt.block_on(async { self.inference_results_handle.lock().unwrap().take().unwrap().await.expect("Something went wrong while closing."); });
+    }
+
+    pub fn get_id(&self) -> uuid::Uuid {
+        self.client_id
+    }
+
+    pub async fn send_tensor(&self, inf_req: PositionInferenceRequest) -> (u64, tokio::sync::oneshot::Receiver<PositionInferenceResult>) {
+        let id = inf_req.get_id();
+        let mut connection = self.pushing_connection.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let id = self.counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let buf = serialize(inf_req);
 
-        let buf = serialize(tens);
-
-        let _: () = connection.rpush(INFERENCE_BUFFER, buf.view()).await.unwrap();
         self.pending.insert(id, tx); // dashmap magic
+        // insert tx, rx pair before going to redis
+
+        let _: () = connection.rpush(INFERENCE_BUFFER_KEY, buf.view()).await.unwrap();
+
         (id, rx)
     }
     
-    pub async fn single_inference(&self, tens: PositionWithContextTensor) -> PositionInferenceResult {
-        let (_, rx) = self.send_tensor(tens).await;
+    pub async fn single_inference(&self, inf_req: PositionInferenceRequest) -> PositionInferenceResult {
+        let (_, rx) = self.send_tensor(inf_req).await;
+
         rx.await.unwrap()
     }
 }
 
 pub struct InferenceBatchManager {
-    connection: redis::aio::MultiplexedConnection,
+    pulling_connection: redis::aio::MultiplexedConnection,
+    pushing_connection: redis::aio::MultiplexedConnection,
     minimum_batch_size: usize,
     max_poll_misses: usize,
     short_poll_duration: f64,
-    rt: tokio::runtime::Handle,
+    rt_handle: tokio::runtime::Handle,
 }
 
 impl InferenceBatchManager {
     // TODO handle disconnected clients; clean up their lists
-    pub fn new(uri: &str, minimum_batch_size: usize, max_poll_misses: usize, short_poll_duration: f64, rt: tokio::runtime::Handle) -> Self {
-        let connection = rt.block_on(async {
-            let client = redis::Client::open(uri)?;
-            client.get_multiplexed_async_connection().await
-        }).unwrap();
-        Self { connection, minimum_batch_size, max_poll_misses, short_poll_duration, rt }
+    pub fn try_new(uri: &str, minimum_batch_size: usize, max_poll_misses: usize, short_poll_duration: f64, rt_handle: tokio::runtime::Handle) -> Result<Self, redis::RedisError> {
+        let pulling_connection = match get_multiplexed_connection(&rt_handle, uri) {
+            Ok(connection) => {
+                connection
+            }
+            Err(what) => {
+                return Err(what);
+            }
+        };
+
+        let pushing_connection = match get_multiplexed_connection(&rt_handle, uri) {
+            Ok(connection) => {
+                connection
+            }
+            Err(what) => {
+                return Err(what);
+            }
+        };
+
+        Ok(Self { pulling_connection, pushing_connection, minimum_batch_size, max_poll_misses, short_poll_duration, rt_handle })
     }
 
-    pub async fn get_batch(&mut self) -> (tch::Tensor, Vec<usize>, Vec<uuid::Uuid>) {
+    pub async fn get_batch(&mut self) -> (tch::Tensor, Vec<u64>, Vec<uuid::Uuid>) {
         let mut tens_buf: Vec<tch::Tensor> = Vec::new();
-        let mut move_id_buf: Vec<usize> = Vec::new();
+        let mut move_id_buf: Vec<u64> = Vec::new();
         let mut requester_id_buf: Vec<uuid::Uuid> = Vec::new();
         // TODO tokio run with timeout that returns whatever we got
         let mut count_misses = 0;
         while (tens_buf.len() < self.minimum_batch_size && count_misses < self.max_poll_misses) || (tens_buf.len() == 0) {
-            let rr: redis::RedisResult<(String, Vec<u8>)> = self.connection.blpop(INFERENCE_BUFFER, self.short_poll_duration).await;
+            let rr: redis::RedisResult<(String, Vec<u8>)> = self.pulling_connection.blpop(INFERENCE_BUFFER_KEY, self.short_poll_duration).await;
             match rr {
                 Ok((_key, payload)) => {
                     let r = flexbuffers::Reader::get_root(payload.as_slice()).unwrap();
@@ -140,8 +177,8 @@ impl InferenceBatchManager {
         // self.rt.block_on(self.get_batch())
     }
 
-    pub async fn publish_inference_results(&self, stacked_priors: tch::Tensor, value: Vec<f64>, move_ids: Vec<usize>, client_ids: Vec<uuid::Uuid>) {
-        let mut connection = self.connection.clone();
+    pub async fn publish_inference_results(&self, stacked_priors: tch::Tensor, value: Vec<f64>, move_ids: Vec<u64>, client_ids: Vec<uuid::Uuid>) {
+        let mut connection = self.pushing_connection.clone();
 
         debug_assert_eq!(stacked_priors.size()[0] as usize, value.len());
         debug_assert_eq!(value.len(), move_ids.len());

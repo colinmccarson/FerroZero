@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+use std::hash::DefaultHasher;
+use std::hash::Hash;
 use std::sync::Arc;
 use futures;
 use tokio;
@@ -29,6 +31,7 @@ pub struct ChessTree {
     exploration: f64,
     rt_handle: tokio::runtime::Handle,
     inference_client: Arc<InferenceClient>,
+    hasher: DefaultHasher,
 }
 
 
@@ -59,7 +62,7 @@ impl ExpandedPositionNode {
             }
             Err(value) => { (None, value) } // for terminal nodes, we won't get a prior
         };
-        let mut me = ExpandedPositionNode {
+        let me = ExpandedPositionNode {
             index: 0, // set correctly below
             parent: deferred_node.parent,
             action: deferred_node.action,
@@ -72,8 +75,9 @@ impl ExpandedPositionNode {
             color_to_play: deferred_node.color_to_play,
             priors,
         };
-        tree.expanded_arena.get_mut(me.parent).unwrap().deferred_children.remove(&deferred_node.index);
+        let parent_index = me.parent;
         let ind = tree.expanded_arena.push(me);
+        tree.expanded_arena.get_mut(parent_index).unwrap().deferred_children.remove(&deferred_node.index);
         tree.expanded_arena.get_mut(ind).unwrap().index = ind;
         ind
     }
@@ -123,11 +127,14 @@ struct DeferredPositionNode {
 }
 
 impl DeferredPositionNode {
-    fn new_and_push(tree: &mut ChessTree, parent: &ExpandedPositionNode, mv: Move) -> usize {
+    fn new_and_push(tree: &mut ChessTree, parent_index: usize, mv: Move) -> usize {
+        let parent = tree.expanded_arena.get(parent_index).unwrap();
         let board = parent.chessboard.play_move(&mv);
         let inf_tens = DeferredPositionNode::make_tensor_from_parts(
             board, Colors::opposite_color(parent.color_to_play), parent, tree
         );
+        let board_hash = board.get_slow_hash(&mut tree.hasher);
+        let inf_req = PositionInferenceRequest::new(inf_tens, board_hash, tree.inference_client.get_id());
         let cli_ref = tree.inference_client.clone();
         let me = DeferredPositionNode {
             index: 0,  // reset correctly below
@@ -136,7 +143,7 @@ impl DeferredPositionNode {
             action: Some(mv),
             chessboard: board.clone(),
             inference_result: Ok(tree.spawn(async move {
-                cli_ref.single_inference(inf_tens).await
+                cli_ref.single_inference(inf_req).await
             })),
             color_to_play: Colors::opposite_color(parent.color_to_play),
         };
@@ -145,7 +152,8 @@ impl DeferredPositionNode {
         ind
     }
 
-    fn new_and_push_with_value(tree: &mut ChessTree, parent: &ExpandedPositionNode, mv: Move, value: f64) -> usize {
+    fn new_and_push_with_value(tree: &mut ChessTree, parent_index: usize, mv: Move, value: f64) -> usize {
+        let parent = tree.expanded_arena.get(parent_index).unwrap();
         let board = parent.chessboard.play_move(&mv);
         let me = DeferredPositionNode {
             index: 0,  // reset correctly below
@@ -168,6 +176,7 @@ impl DeferredPositionNode {
     pub fn new_game_root(tree: &mut ChessTree) -> usize {
         let board = Chessboard::new();
         let root_tens = board.to_root_tensor();
+        let root_inf_req = PositionInferenceRequest::new(root_tens, board.get_slow_hash(&mut tree.hasher), tree.inference_client.get_id());
         let cli_ref = tree.inference_client.clone();
         let me = DeferredPositionNode {
             index: 0,
@@ -175,7 +184,7 @@ impl DeferredPositionNode {
             action: None,
             chessboard: board.clone(),
             inference_result: Ok(tree.spawn(
-                async move { cli_ref.single_inference(root_tens).await }
+                async move { cli_ref.single_inference(root_inf_req).await }
             )),
             probability: 1f64,
             color_to_play: Colors::WHITE,
@@ -221,6 +230,10 @@ impl ChessTree {
         self.rt_handle.block_on(future)
     }
 
+    pub fn finish(&self) {
+        self.inference_client.close(self.rt_handle.clone());
+    }
+
     pub fn new_with_inference(exploration: f64, rt: tokio::runtime::Handle) -> ChessTree {
         let mut me = ChessTree {
             expanded_arena: Arena::new(),
@@ -229,13 +242,14 @@ impl ChessTree {
             total_move_count: 0,
             rt_handle: rt.clone(),
             exploration,
-            inference_client: InferenceClient::new(&INFERENCE_BUFFER, rt.clone()),
+            inference_client: InferenceClient::new(&REDIS_URI, rt.clone()),
+            hasher: DefaultHasher::default()
         };
 
         let root_ind = DeferredPositionNode::new_game_root(&mut me);
         let root = me.deferred_arena.pop(root_ind); // reuses inference req code path
         ExpandedPositionNode::from_deferred_node_and_push(&mut me, root);
-
+        me.expand_node(0);
         me
     }
 
@@ -280,8 +294,12 @@ impl ChessTree {
         }
     }
 
-    pub fn get_root(&self) -> &ExpandedPositionNode {
+    fn get_root(&self) -> &ExpandedPositionNode {
         self.expanded_arena.get(0).unwrap()
+    }
+
+    pub fn get_value(&self) -> f64 {
+        self.get_root().value_sum
     }
 
     fn select_and_rollout(&mut self) {
@@ -306,26 +324,35 @@ impl ChessTree {
 
     // TODO try kalmogorov network (joe weber sent this to me)
     // TODO set illegal logits to -inf so they don't get gradient signal
+    // TODO(cmccarson): need to keep a cleanup list somewhere; program may exit without
+    // exploring all expanded nodes, but expand_node will generate inference requests for
+    // all of them
 
-    fn expand_node(&mut self, node: &mut ExpandedPositionNode) {
-        if !node.is_visited() {
+    fn expand_node(&mut self, node_index: usize) {
+        // borrow checker shenanigans
+        let (nxt_boards, count, color_to_play) = {
+            let node = self.expanded_arena.get(node_index).unwrap();
             let (nxt_boards, count) = node.chessboard.generate_next_legal_boards(node.color_to_play);
-            for i in 0..count {
-                let (board, mv) = nxt_boards[i]; // TODO board & mv should probably not be Copy and just use clone where needed
-                let maybe_terminal = self.get_terminal_position(&board, Colors::opposite_color(node.color_to_play));
-                match maybe_terminal {
-                    None => {
-                        let child_node = DeferredPositionNode::new_and_push(self, node, mv);
-                        node.deferred_children.insert(child_node);
-                    }
-                    Some(terminal) => {
-                        let value = match terminal {
-                            TerminalState::LOSS => { -1 }
-                            TerminalState::DRAW => { 0 }
-                        } as f64;
-                        let child_node = DeferredPositionNode::new_and_push_with_value(self, node, mv, value);
-                        node.deferred_children.insert(child_node);
-                    }
+            (nxt_boards, count, node.color_to_play)
+        };
+
+        for i in 0..count {
+            let (board, mv) = nxt_boards[i]; // TODO board & mv should probably not be Copy and just use clone where needed
+            let maybe_terminal = self.get_terminal_position(&board, Colors::opposite_color(color_to_play));
+            match maybe_terminal {
+                None => {
+                    let child_node = DeferredPositionNode::new_and_push(self, node_index, mv);
+                    let node = self.expanded_arena.get_mut(node_index).unwrap();
+                    node.deferred_children.insert(child_node);
+                }
+                Some(terminal) => {
+                    let value = match terminal {
+                        TerminalState::LOSS => { -1 }
+                        TerminalState::DRAW => { 0 }
+                    } as f64;
+                    let child_node = DeferredPositionNode::new_and_push_with_value(self, node_index, mv, value);
+                    let node = self.expanded_arena.get_mut(node_index).unwrap();
+                    node.deferred_children.insert(child_node);
                 }
             }
         }
@@ -335,6 +362,7 @@ impl ChessTree {
     fn rollout(&mut self, deferred_node_index: usize) {
         let node = self.deferred_arena.pop(deferred_node_index);
         let mut cur_node_ind = ExpandedPositionNode::from_deferred_node_and_push(self, node);
+        self.expand_node(cur_node_ind);
         let mut value = -self.expanded_arena.get(cur_node_ind).unwrap().value_sum;
         while !self.expanded_arena.get(cur_node_ind).unwrap().is_root() {
             let parent_ind = self.expanded_arena.get(cur_node_ind).unwrap().parent;
