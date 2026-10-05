@@ -336,6 +336,12 @@ impl ChessTree {
     fn select_and_rollout(&mut self) {
         let mut cur = self.get_root();
         loop {
+            // Terminal nodes have no children/deferred_children, so select_child has nothing to pick.
+            if cur.priors.is_none() {
+                let idx = cur.index;
+                self.revisit_terminal(idx);
+                return;
+            }
             let preferred_child = self.select_child(cur);
             match preferred_child {
                 Ok(child) => cur = child,
@@ -392,11 +398,24 @@ impl ChessTree {
     /// Applies the deferred inference result & invalidates the deferred node index
     fn rollout(&mut self, deferred_node_index: usize) {
         let node = self.deferred_arena.pop(deferred_node_index);
-        let mut cur_node_ind = ExpandedPositionNode::from_deferred_node_and_push(self, node);
+        let cur_node_ind = ExpandedPositionNode::from_deferred_node_and_push(self, node);
         if self.expanded_arena.get(cur_node_ind).unwrap().priors.is_some() {
             self.expand_node(cur_node_ind);
         }
-        let mut value = -self.expanded_arena.get(cur_node_ind).unwrap().value_sum;
+        let leaf_value = self.expanded_arena.get(cur_node_ind).unwrap().value_sum;
+        self.backup(cur_node_ind, leaf_value);
+    }
+
+    // TODO(cmccarson) double check re-backing-up a terminal on every reselection is right.
+    fn revisit_terminal(&mut self, leaf_index: usize) {
+        let leaf_value = self.expanded_arena.get(leaf_index).unwrap().value_sum;
+        self.backup(leaf_index, leaf_value);
+    }
+
+    /// Backs up leaf_value through leaf_index's ancestors to the root, flipping sign each ply.
+    fn backup(&mut self, leaf_index: usize, leaf_value: f64) {
+        let mut value = -leaf_value;
+        let mut cur_node_ind = leaf_index;
         while !self.expanded_arena.get(cur_node_ind).unwrap().is_root() {
             let parent_ind = self.expanded_arena.get(cur_node_ind).unwrap().parent;
             let parent = self.expanded_arena.get_mut(parent_ind).unwrap();
