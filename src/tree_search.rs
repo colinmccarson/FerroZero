@@ -77,8 +77,11 @@ impl ExpandedPositionNode {
         };
         let parent_index = me.parent;
         let ind = tree.expanded_arena.push(me);
-        tree.expanded_arena.get_mut(parent_index).unwrap().deferred_children.remove(&deferred_node.index);
         tree.expanded_arena.get_mut(ind).unwrap().index = ind;
+        if ind != parent_index {
+            tree.expanded_arena.get_mut(parent_index).unwrap().deferred_children.remove(&deferred_node.index);
+            tree.expanded_arena.get_mut(parent_index).unwrap().children.push(ind);
+        }
         ind
     }
 
@@ -90,8 +93,12 @@ impl ExpandedPositionNode {
         self.value_sum / (self.visit_count as f64)
     }
 
-    fn ucb(&self, exploration: f64) -> f64 { // U(s, a), s is the parent, a is self
-        self.mean_action_value_from_s() + exploration * self.probability * ((self.visit_count as f64).sqrt() / (1f64 + self.visit_count as f64))
+    fn q_from_parent_perspective(&self) -> f64 {
+        -self.mean_action_value_from_s()
+    }
+
+    fn ucb(&self, exploration: f64, parent_visit_count: f64) -> f64 { // Q(s,a) + U(s, a), s is the parent, a is self
+        self.q_from_parent_perspective() + exploration * self.probability * (parent_visit_count.sqrt() / (1f64 + self.visit_count as f64))
     }
 
     fn is_visited(&self) -> bool {
@@ -195,16 +202,16 @@ impl DeferredPositionNode {
     fn make_tensor_from_parts(chessboard: Chessboard, color_to_play: Colors, parent: &ExpandedPositionNode, tree: &ChessTree) -> PositionWithContextTensor {
         let meta = chessboard.to_mv_metadata_tensor(color_to_play, tree.total_move_count);
         let mut mvs: Array<PositionTensor, 8> = Array::new();
-        mvs.push(chessboard.to_mv_tensor(color_to_play, tree.get_repetition_count(&chessboard)));
+        mvs.push(chessboard.to_mv_tensor(color_to_play, tree.get_repetition_count(&chessboard, parent.index)));
         let mut history_count: usize = 7;
         let mut cur = tree.expanded_arena.get(parent.index).unwrap();
         while history_count != 0 && !cur.is_root() {
-            mvs.push(cur.chessboard.to_mv_tensor(cur.color_to_play, tree.get_repetition_count(&chessboard)));
+            mvs.push(cur.chessboard.to_mv_tensor(cur.color_to_play, tree.get_repetition_count(&chessboard, parent.index)));
             cur = &cur.get_parent(tree);
             history_count -= 1;
         }
         for i in 0..std::cmp::min(history_count, tree.history.len()) {
-            mvs.push(tree.history[tree.history.len() - 1 - i].to_mv_tensor(color_to_play, tree.get_repetition_count(&chessboard)));
+            mvs.push(tree.history[tree.history.len() - 1 - i].to_mv_tensor(color_to_play, tree.get_repetition_count(&chessboard, parent.index)));
             history_count -= 1;
         }
         for _ in 0..history_count {
@@ -258,7 +265,7 @@ impl ChessTree {
         // TODO send node board, value, and probabilities to replay buffer
         let root = self.get_root();
         let probs = self.get_action_probabilities(temperature);
-        let next_root = if temperature <= 1e-9 {
+        let mut next_root = if temperature <= 1e-9 {
             root.children.iter().map(|&i| self.expanded_arena.get(i).unwrap()).max_by_key(|&x| x.visit_count).unwrap()
         } else {
             let mut rng = rng();
@@ -270,11 +277,30 @@ impl ChessTree {
         self.history.push(root.chessboard);
         self.deferred_arena = Arena::new();
         self.expanded_arena = Arena::new();
+        // next_root.index/.parent and its children/deferred_children all refer to
+        // slots in the arenas we just discarded; it becomes slot 0 of the fresh
+        // expanded_arena, so re-root it and rebuild its own deferred children there.
+        next_root.index = 0;
+        next_root.parent = 0;
+        next_root.children = Array::new();
+        next_root.deferred_children = HashSet::new();
         self.expanded_arena.push(next_root);
+        self.expand_node(0);
     }
 
-    fn get_repetition_count(&self, board: &Chessboard) -> u32 {
-        self.history.iter().filter(|&b| b == board).count() as u32 // TODO replace with zobrist eq
+    fn get_repetition_count(&self, board: &Chessboard, parent_index: usize) -> u32 {
+        let mut count = self.history.iter().filter(|&b| b == board).count() as u32; // TODO replace with zobrist eq
+        let mut cur = self.expanded_arena.get(parent_index).unwrap();
+        loop {
+            if &cur.chessboard == board {
+                count += 1;
+            }
+            if cur.is_root() {
+                break;
+            }
+            cur = cur.get_parent(self);
+        }
+        count
     }
 
     fn get_action_probabilities(&self, temperature: f64) -> Vec<f64> {
@@ -283,15 +309,20 @@ impl ChessTree {
     }
 
     fn select_child(&self, cur: &ExpandedPositionNode) -> Result<&ExpandedPositionNode, usize> {
-        let best_expanded_child = cur.children.iter().map(|&i| self.expanded_arena.get(i).unwrap()).reduce(|x, y| {
-            if x.ucb(self.exploration) > y.ucb(self.exploration) { x } else { y }
+        let parent_visit_count = cur.visit_count as f64;
+        let expanded = cur.children.iter().map(|&i| {
+            let child = self.expanded_arena.get(i).unwrap();
+            (child.ucb(self.exploration, parent_visit_count), Ok(child))
         });
-        match best_expanded_child {
-            Some(child) => Ok(child),
-            None => {
-                Err(*cur.deferred_children.iter().last().unwrap())
-            }
-        }
+        let deferred = cur.deferred_children.iter().map(|&i| {
+            let child = self.deferred_arena.get(i).unwrap();
+            let u = self.exploration * child.probability * parent_visit_count.sqrt(); // Q = 0, N = 0
+            (u, Err(i))
+        });
+        expanded.chain(deferred)
+            .reduce(|a, b| if a.0 >= b.0 { a } else { b })
+            .map(|(_, result)| result)
+            .expect("expand_node should have populated at least one child or deferred child")
     }
 
     fn get_root(&self) -> &ExpandedPositionNode {
@@ -338,7 +369,7 @@ impl ChessTree {
 
         for i in 0..count {
             let (board, mv) = nxt_boards[i]; // TODO board & mv should probably not be Copy and just use clone where needed
-            let maybe_terminal = self.get_terminal_position(&board, Colors::opposite_color(color_to_play));
+            let maybe_terminal = self.get_terminal_position(&board, Colors::opposite_color(color_to_play), node_index);
             match maybe_terminal {
                 None => {
                     let child_node = DeferredPositionNode::new_and_push(self, node_index, mv);
@@ -362,7 +393,9 @@ impl ChessTree {
     fn rollout(&mut self, deferred_node_index: usize) {
         let node = self.deferred_arena.pop(deferred_node_index);
         let mut cur_node_ind = ExpandedPositionNode::from_deferred_node_and_push(self, node);
-        self.expand_node(cur_node_ind);
+        if self.expanded_arena.get(cur_node_ind).unwrap().priors.is_some() {
+            self.expand_node(cur_node_ind);
+        }
         let mut value = -self.expanded_arena.get(cur_node_ind).unwrap().value_sum;
         while !self.expanded_arena.get(cur_node_ind).unwrap().is_root() {
             let parent_ind = self.expanded_arena.get(cur_node_ind).unwrap().parent;
@@ -374,10 +407,10 @@ impl ChessTree {
     }
 
     /// Color of the player trying to move
-    pub fn get_terminal_position(&self, chessboard: &Chessboard, color: Colors) -> Option<TerminalState> {
+    pub fn get_terminal_position(&self, chessboard: &Chessboard, color: Colors, parent_index: usize) -> Option<TerminalState> {
         if chessboard.king_is_checkmated(color) {
             Some(TerminalState::LOSS)
-        } else if chessboard.is_draw_by_insufficient_material_or_50_move_rule() || self.get_repetition_count(chessboard) == 2 {
+        } else if chessboard.is_draw_by_insufficient_material_or_50_move_rule() || self.get_repetition_count(chessboard, parent_index) == 2 {
             Some(TerminalState::DRAW)
         } else {
             None
