@@ -1,21 +1,20 @@
 use bytemuck;
-use std::borrow::Borrow;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde::ser::SerializeStruct;
-use tch;
-use tch::IndexOp;
 use chess_utils::consts::{RANK_1, RANK_8};
-use chess_utils::utils::{get_direction_to_target};
+use chess_utils::utils::get_direction_to_target;
 use chess_utils::utils::get_distance_in_direction_not_zero;
-use chess_utils::utils::map_rank_and_file_to_sq;
 use chess_utils::utils::get_file_index;
 use chess_utils::utils::get_rank_index;
+use chess_utils::utils::map_rank_and_file_to_sq;
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Borrow;
+use tch;
+use tch::IndexOp;
 
-use crate::chessboard::{Chessboard, PieceType};
 use crate::chessboard::Colors;
 use crate::chessboard::Move;
+use crate::chessboard::{Chessboard, PieceType};
 use crate::datastructures::Array;
-
 
 #[inline]
 fn map_8x8_plane_idx_to_sq(i: i32, j: i32) -> Option<u64> {
@@ -34,7 +33,6 @@ fn map_sq_to_8x8_plane_idx(sq: u64) -> (i32, i32) {
     (7 - rank, file)
 }
 
-
 /// Indexing scheme in the first 56 is (direction, num squares)
 #[derive(Debug)]
 pub struct PositionPrior(tch::Tensor);
@@ -43,9 +41,12 @@ impl PositionPrior {
     pub const EXPECTED_SHAPE: [i64; 3] = [8, 8, 73];
 
     pub fn new() -> Self {
-        Self(tch::Tensor::zeros(&Self::EXPECTED_SHAPE, (tch::Kind::Half, tch::Device::Cpu)))
+        Self(tch::Tensor::zeros(
+            &Self::EXPECTED_SHAPE,
+            (tch::Kind::Half, tch::Device::Cpu),
+        ))
     }
-    
+
     pub fn from_tensor(tens: tch::Tensor) -> Self {
         Self(tens)
     }
@@ -56,9 +57,15 @@ impl PositionPrior {
         // knight, promotions require special handling
         if mv.get_piece_type() == PieceType::KNIGHT {
             return (i, j, get_knightmove_index(mv.get_src(), mv.get_dest()));
-        }
-        else if mv.get_piece_type() == PieceType::PAWN && (mv.get_dest() & (RANK_1 | RANK_8) > 0) && (mv.get_promotion().is_underpromotion()) {
-            return (i, j, get_underpromotion_index(mv.get_src(), mv.get_dest(), mv.get_promotion()));
+        } else if mv.get_piece_type() == PieceType::PAWN
+            && (mv.get_dest() & (RANK_1 | RANK_8) > 0)
+            && (mv.get_promotion().is_underpromotion())
+        {
+            return (
+                i,
+                j,
+                get_underpromotion_index(mv.get_src(), mv.get_dest(), mv.get_promotion()),
+            );
         }
         // any 'queen move'
         let dir = get_direction_to_target(mv.get_src(), mv.get_dest()).unwrap();
@@ -98,7 +105,7 @@ impl Clone for PositionPrior {
 }
 
 impl Clone for PositionTensor {
-    fn clone (&self) -> Self {
+    fn clone(&self) -> Self {
         Self(self.0.copy())
     }
 }
@@ -107,23 +114,26 @@ impl Clone for PositionTensor {
 pub struct PositionInferenceResult {
     priors: PositionPrior,
     value: f64,
-    request_id: u64 
+    request_id: u64,
 }
 
 impl PositionInferenceResult {
     pub fn to_priors_and_value(self) -> (PositionPrior, f64) {
         (self.priors, self.value)
     }
-    
+
     pub fn new(priors: PositionPrior, value: f64, request_id: u64) -> Self {
-        Self { priors, value, request_id }
+        Self {
+            priors,
+            value,
+            request_id,
+        }
     }
-    
+
     pub fn get_request_id(&self) -> u64 {
         self.request_id
     }
 }
-
 
 pub struct PlaneMaskTensor(tch::Tensor);
 
@@ -135,15 +145,21 @@ impl PlaneMaskTensor {
         for i in 0..64 {
             bits[i] = ((board >> i) as i32) & 1i32;
         }
-        let mask: tch::Tensor = tch::Tensor::from_slice(&bits).view((8, 8)).flip(0).flip(1).to_kind(tch::Kind::Bool);
+        let mask: tch::Tensor = tch::Tensor::from_slice(&bits)
+            .view((8, 8))
+            .flip(0)
+            .flip(1)
+            .to_kind(tch::Kind::Bool);
         Self(mask)
     }
-
 }
 
 impl Default for PlaneMaskTensor {
     fn default() -> Self {
-        Self(tch::Tensor::zeros(&Self::EXPECTED_SHAPE, (tch::Kind::Bool, tch::Device::Cpu)))
+        Self(tch::Tensor::zeros(
+            &Self::EXPECTED_SHAPE,
+            (tch::Kind::Bool, tch::Device::Cpu),
+        ))
     }
 }
 
@@ -153,7 +169,10 @@ impl PositionMetadataTensor {
     pub const EXPECTED_SHAPE: [i64; 3] = [8, 8, 7];
 
     pub fn new_zeros() -> Self {
-        PositionMetadataTensor(tch::Tensor::zeros(&Self::EXPECTED_SHAPE, (tch::Kind::Half, tch::Device::Cpu)))
+        PositionMetadataTensor(tch::Tensor::zeros(
+            &Self::EXPECTED_SHAPE,
+            (tch::Kind::Half, tch::Device::Cpu),
+        ))
     }
 
     pub fn set_color(&mut self, color: Colors) {
@@ -171,8 +190,10 @@ impl PositionMetadataTensor {
     pub fn set_castling(&mut self, board: &Chessboard, p1_color: Colors) {
         let p1_can_castle_kingside = board.may_castle_kingside(p1_color) as u32 as f64;
         let p1_can_castle_queenside = board.may_castle_queenside(p1_color) as u32 as f64;
-        let p2_can_castle_kingside = board.may_castle_kingside(Colors::opposite_color(p1_color)) as u32 as f64;
-        let p2_can_castle_queenside = board.may_castle_queenside(Colors::opposite_color(p1_color)) as u32 as f64;
+        let p2_can_castle_kingside =
+            board.may_castle_kingside(Colors::opposite_color(p1_color)) as u32 as f64;
+        let p2_can_castle_queenside =
+            board.may_castle_queenside(Colors::opposite_color(p1_color)) as u32 as f64;
         let _ = self.0.i((.., .., 2)).fill_(p1_can_castle_kingside);
         let _ = self.0.i((.., .., 3)).fill_(p1_can_castle_queenside);
         let _ = self.0.i((.., .., 4)).fill_(p2_can_castle_kingside);
@@ -186,7 +207,10 @@ impl PositionTensor {
     pub const EXPECTED_SHAPE: [i64; 3] = [8, 8, 14];
 
     pub fn set_plane_with_mask(&mut self, plane_index: usize, mask: &PlaneMaskTensor, value: f64) {
-        let _ = self.0.i((.., .., plane_index as i64)).masked_fill_(&mask.0, value);
+        let _ = self
+            .0
+            .i((.., .., plane_index as i64))
+            .masked_fill_(&mask.0, value);
     }
 
     pub fn set_plane_with_bitboard(&mut self, plane_idx: usize, board: u64, value: f64) {
@@ -195,13 +219,19 @@ impl PositionTensor {
     }
 
     pub fn new_zeros() -> Self {
-        PositionTensor(tch::Tensor::zeros(&Self::EXPECTED_SHAPE, (tch::Kind::Half, tch::Device::Cpu)))
+        PositionTensor(tch::Tensor::zeros(
+            &Self::EXPECTED_SHAPE,
+            (tch::Kind::Half, tch::Device::Cpu),
+        ))
     }
 }
 
 impl Default for PositionTensor {
     fn default() -> Self {
-        Self(tch::Tensor::zeros(&Self::EXPECTED_SHAPE, (tch::Kind::Half, tch::Device::Cpu)))
+        Self(tch::Tensor::zeros(
+            &Self::EXPECTED_SHAPE,
+            (tch::Kind::Half, tch::Device::Cpu),
+        ))
     }
 }
 
@@ -292,7 +322,11 @@ macro_rules! impl_serializable_tensor {
 }
 
 impl_serializable_tensor!(PositionPrior, dtype = tch::Kind::Float, rust_ty = f32);
-impl_serializable_tensor!(PositionWithContextTensor, dtype = tch::Kind::Float, rust_ty = f32);
+impl_serializable_tensor!(
+    PositionWithContextTensor,
+    dtype = tch::Kind::Float,
+    rust_ty = f32
+);
 
 #[derive(Serialize, Deserialize)]
 pub struct PositionInferenceRequest {
@@ -307,7 +341,11 @@ impl PositionInferenceRequest {
     }
 
     pub fn new(tensor: PositionWithContextTensor, move_id: u64, requester_id: uuid::Uuid) -> Self {
-        Self {tensor, move_id, requester_id}
+        Self {
+            tensor,
+            move_id,
+            requester_id,
+        }
     }
 
     pub fn get_id(&self) -> u64 {
@@ -326,7 +364,9 @@ pub fn get_knightmove_index(src: u64, dest: u64) -> i32 {
     let rank_diff = dest_rank - src_rank;
     let file_diff = dest_file - src_file;
 
-    if !((rank_diff.abs() == 2 && file_diff.abs() == 1) || (rank_diff.abs() == 1 && file_diff.abs() == 2)) {
+    if !((rank_diff.abs() == 2 && file_diff.abs() == 1)
+        || (rank_diff.abs() == 1 && file_diff.abs() == 2))
+    {
         panic!("Not a knight move!");
     }
 

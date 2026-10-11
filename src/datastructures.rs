@@ -4,7 +4,8 @@ use std::ops::IndexMut;
 use std::ptr;
 // TODO want to use this for all MoveLists
 
-pub struct Array<T, const N: usize> {  // TODO use maybe uninit things
+pub struct Array<T, const N: usize> {
+    // TODO use maybe uninit things
     arr: [MaybeUninit<T>; N],
     len: usize,
 }
@@ -14,8 +15,11 @@ impl<T, const N: usize> Array<T, N> {
         let arr: [MaybeUninit<T>; N] = unsafe { MaybeUninit::uninit().assume_init() };
         Self { arr, len: 0 }
     }
-    
-    pub fn new_with_default(default: T) -> Self where T: Clone {
+
+    pub fn new_with_default(default: T) -> Self
+    where
+        T: Clone,
+    {
         let arr: [MaybeUninit<T>; N] = unsafe { MaybeUninit::uninit().assume_init() };
         let mut me = Self { arr, len: 0 };
         for _ in 0..N {
@@ -39,9 +43,8 @@ impl<T, const N: usize> Array<T, N> {
     }
 
     pub fn iter(&self) -> ArrayIter<'_, T> {
-        let slice: &[T] = unsafe {
-            std::slice::from_raw_parts(self.arr.as_ptr() as *const T, self.len)
-        };
+        let slice: &[T] =
+            unsafe { std::slice::from_raw_parts(self.arr.as_ptr() as *const T, self.len) };
         ArrayIter { slice }
     }
 
@@ -50,7 +53,6 @@ impl<T, const N: usize> Array<T, N> {
         unsafe { std::slice::from_raw_parts(self.arr.as_ptr() as *const u8, self.len) }
     }
 }
-
 
 impl<T, const N: usize> Index<usize> for Array<T, N> {
     type Output = T;
@@ -71,7 +73,7 @@ pub struct ArrayIter<'a, T> {
     slice: &'a [T],
 }
 
-impl <'a, T> Iterator for ArrayIter<'a, T> {
+impl<'a, T> Iterator for ArrayIter<'a, T> {
     type Item = &'a T;
     fn next(&mut self) -> Option<Self::Item> {
         if self.slice.is_empty() {
@@ -83,7 +85,6 @@ impl <'a, T> Iterator for ArrayIter<'a, T> {
         }
     }
 }
-
 
 impl<'a, T, const N: usize> IntoIterator for &'a Array<T, N> {
     type Item = &'a T;
@@ -112,16 +113,27 @@ impl<T, const N: usize> Clone for Array<T, N> {
     }
 }
 
-pub struct RingBuffer<T, const N: usize> where T: Copy {
+pub struct RingBuffer<T, const N: usize>
+where
+    T: Copy,
+{
     arr: Array<T, N>,
     head: usize,
     tail: usize,
-    size: usize
+    size: usize,
 }
 
-impl<T, const N: usize> RingBuffer<T, N> where T: Copy {
+impl<T, const N: usize> RingBuffer<T, N>
+where
+    T: Copy,
+{
     pub fn new() -> Self {
-        Self { arr: Array::new(), head: 0usize, tail: 0, size: 0 }
+        Self {
+            arr: Array::new(),
+            head: 0usize,
+            tail: 0,
+            size: 0,
+        }
     }
 
     /// Returns true if the ringbuffer head was overwritten
@@ -134,7 +146,7 @@ impl<T, const N: usize> RingBuffer<T, N> where T: Copy {
         }
         self.arr.push(item);
         self.size += 1;
-        self.tail = (self.tail + 1 ) % N;
+        self.tail = (self.tail + 1) % N;
         false
     }
 
@@ -152,7 +164,10 @@ impl<T, const N: usize> RingBuffer<T, N> where T: Copy {
         self.size
     }
 
-    pub fn fill(&mut self, value: T) where T: Clone {
+    pub fn fill(&mut self, value: T)
+    where
+        T: Clone,
+    {
         for i in 0..self.arr.len() {
             self.arr[i] = value.clone();
         }
@@ -164,8 +179,10 @@ impl<T, const N: usize> RingBuffer<T, N> where T: Copy {
     }
 }
 
-
-impl<T, const N: usize> Index<usize> for RingBuffer<T, N> where T: Copy {
+impl<T, const N: usize> Index<usize> for RingBuffer<T, N>
+where
+    T: Copy,
+{
     type Output = T;
 
     fn index(&self, index: usize) -> &Self::Output {
@@ -174,13 +191,15 @@ impl<T, const N: usize> Index<usize> for RingBuffer<T, N> where T: Copy {
     }
 }
 
-impl<T, const N: usize> IndexMut<usize> for RingBuffer<T, N> where T: Copy {
+impl<T, const N: usize> IndexMut<usize> for RingBuffer<T, N>
+where
+    T: Copy,
+{
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         assert!(index < self.size, "index out of bounds");
         &mut self.arr[(self.head + index) % N]
     }
 }
-
 
 pub struct Arena<T> {
     arena: Vec<Option<T>>,
@@ -190,7 +209,11 @@ pub struct Arena<T> {
 
 impl<T> Arena<T> {
     pub fn new() -> Self {
-        Self { arena: Vec::new(), free: Vec::new(), size: 0 }
+        Self {
+            arena: Vec::new(),
+            free: Vec::new(),
+            size: 0,
+        }
     }
 
     pub fn push(&mut self, item: T) -> usize {
@@ -199,8 +222,7 @@ impl<T> Arena<T> {
             self.arena[ind] = Some(item);
             self.size += 1;
             ind
-        }
-        else {
+        } else {
             let ind = self.arena.len();
             self.arena.push(Some(item));
             self.size += 1;
@@ -226,5 +248,4 @@ impl<T> Arena<T> {
     pub fn len(&self) -> usize {
         self.size
     }
-
 }
