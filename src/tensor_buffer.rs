@@ -1,3 +1,4 @@
+use redis::Commands;
 use std::ops::Deref;
 // redis in background
 // when queried for tensors, grabs a batch
@@ -25,18 +26,15 @@ fn serialize<T>(value: T) -> FlexbufferSerializer where T: Serialize {
     s
 }
 
-fn get_multiplexed_connection(rt_handle: &tokio::runtime::Handle, uri: &str) -> Result<aio::MultiplexedConnection, RedisError> {
-    rt_handle.block_on(async {
-        let client = redis::Client::open(uri)?;
-        client.get_multiplexed_async_connection().await
-    })
+fn get_redis_connection(uri: &str) -> Result<redis::Connection, RedisError> {
+    let client = redis::Client::open(uri)?;
+    client.get_connection()
 }
 
 type PendingMap = Arc<dashmap::DashMap<u64, tokio::sync::oneshot::Sender<PositionInferenceResult>>>;
 
 pub struct InferenceClient {
-    pushing_connection: redis::aio::MultiplexedConnection,
-    pulling_connection: redis::aio::MultiplexedConnection,
+    pushing_connection: redis::Connection,
     pending: PendingMap,
     counter: std::sync::atomic::AtomicU64, // TODO(cmccarson) decide if should use
     client_id: uuid::Uuid,
@@ -44,7 +42,7 @@ pub struct InferenceClient {
     inference_results_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
-async fn listen_for_inference_results(mut pulling_connection: MultiplexedConnection, client_id: uuid::Uuid, pending: PendingMap, mut shutdown: tokio::sync::watch::Receiver<()>) {
+async fn listen_for_inference_results(mut pulling_connection: redis::Connection, client_id: uuid::Uuid, pending: PendingMap, mut shutdown: tokio::sync::watch::Receiver<()>) {
     loop {
         tokio::select! {
                 _ = shutdown.changed() => break,
@@ -61,10 +59,9 @@ async fn listen_for_inference_results(mut pulling_connection: MultiplexedConnect
 }
 
 impl InferenceClient {
-    pub fn new(uri: &str, rt_handle: tokio::runtime::Handle) -> Arc<Self> {
-        let pushing_connection = get_multiplexed_connection(&rt_handle, uri).unwrap();
-        let pulling_connection = get_multiplexed_connection(&rt_handle, uri).unwrap();
-        let pulling_connection_for_closure = pulling_connection.clone();
+    pub fn new(uri: &str, rt_handle: tokio::runtime::Handle) -> Self {
+        let pushing_connection = get_redis_connection(uri).unwrap();
+        let pulling_connection = get_redis_connection(uri).unwrap();
         let pending = Arc::new(dashmap::DashMap::new());
         let pending_for_closure = pending.clone();
         let counter = std::sync::atomic::AtomicU64::new(0);
@@ -72,12 +69,10 @@ impl InferenceClient {
         let client_id_for_closure = client_id.clone();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
         let inference_results_handle = Mutex::new(Some(rt_handle.spawn(async move {
-            listen_for_inference_results(pulling_connection_for_closure, client_id_for_closure, pending_for_closure, shutdown_rx).await
+            listen_for_inference_results(pulling_connection, client_id_for_closure, pending_for_closure, shutdown_rx).await
         })));
 
-        let me = Self { pushing_connection, pulling_connection, pending, counter, client_id, shutdown_tx, inference_results_handle};
-        let arc = Arc::new(me);
-        arc
+        Self { pushing_connection, pending, counter, client_id, shutdown_tx, inference_results_handle}
     }
 
     pub fn close(&self, rt: tokio::runtime::Handle) {
@@ -91,24 +86,22 @@ impl InferenceClient {
         self.client_id
     }
 
-    pub async fn send_tensor(&self, inf_req: PositionInferenceRequest) -> (u64, tokio::sync::oneshot::Receiver<PositionInferenceResult>) {
+    pub fn send_tensor(&mut self, inf_req: PositionInferenceRequest) -> (u64, tokio::sync::oneshot::Receiver<PositionInferenceResult>) {
         let id = inf_req.get_id();
-        let mut connection = self.pushing_connection.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let buf = serialize(inf_req);
 
         self.pending.insert(id, tx); // dashmap magic
         // insert tx, rx pair before going to redis
 
-        let _: () = connection.rpush(INFERENCE_BUFFER_KEY, buf.view()).await.unwrap();
+        let _: () = self.pushing_connection.rpush(INFERENCE_BUFFER_KEY, buf.view()).unwrap();
 
         (id, rx)
     }
     
-    pub async fn single_inference(&self, inf_req: PositionInferenceRequest) -> PositionInferenceResult {
-        let (_, rx) = self.send_tensor(inf_req).await;
-
-        rx.await.unwrap()
+    pub fn single_inference(&mut self, inf_req: PositionInferenceRequest) -> tokio::sync::oneshot::Receiver<PositionInferenceResult> {
+        let (_, rx) = self.send_tensor(inf_req);
+        rx
     }
 }
 

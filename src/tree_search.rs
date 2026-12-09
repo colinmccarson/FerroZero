@@ -30,7 +30,7 @@ pub struct ChessTree {
     total_move_count: u32,
     exploration: f64,
     rt_handle: tokio::runtime::Handle,
-    inference_client: Arc<InferenceClient>,
+    inference_client: InferenceClient,
     hasher: DefaultHasher,
 }
 
@@ -128,7 +128,7 @@ struct DeferredPositionNode {
     parent: usize,
     action: Option<Move>,
     chessboard: Chessboard,
-    inference_result: Result<tokio::task::JoinHandle<PositionInferenceResult>, f64>,
+    inference_result: Result<tokio::sync::oneshot::Receiver<PositionInferenceResult>, f64>,
     probability: f64,  // from parent
     color_to_play: Colors,
 }
@@ -142,16 +142,13 @@ impl DeferredPositionNode {
         );
         let board_hash = board.get_slow_hash(&mut tree.hasher);
         let inf_req = PositionInferenceRequest::new(inf_tens, board_hash, tree.inference_client.get_id());
-        let cli_ref = tree.inference_client.clone();
         let me = DeferredPositionNode {
             index: 0,  // reset correctly below
             parent: parent.index,
             probability: parent.priors.as_ref().unwrap().to_prob(&mv),
             action: Some(mv),
             chessboard: board.clone(),
-            inference_result: Ok(tree.spawn(async move {
-                cli_ref.single_inference(inf_req).await
-            })),
+            inference_result: Ok(tree.inference_client.single_inference(inf_req)),
             color_to_play: Colors::opposite_color(parent.color_to_play),
         };
         let ind = tree.deferred_arena.push(me);
@@ -184,15 +181,13 @@ impl DeferredPositionNode {
         let board = Chessboard::new();
         let root_tens = board.to_root_tensor();
         let root_inf_req = PositionInferenceRequest::new(root_tens, board.get_slow_hash(&mut tree.hasher), tree.inference_client.get_id());
-        let cli_ref = tree.inference_client.clone();
+        let rx = tree.inference_client.send_tensor(root_inf_req);
         let me = DeferredPositionNode {
             index: 0,
             parent: 0,
             action: None,
             chessboard: board.clone(),
-            inference_result: Ok(tree.spawn(
-                async move { cli_ref.single_inference(root_inf_req).await }
-            )),
+            inference_result: Ok(rx),
             probability: 1f64,
             color_to_play: Colors::WHITE,
         };
